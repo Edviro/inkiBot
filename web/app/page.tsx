@@ -2,15 +2,19 @@
 
 // ============================================================
 // CONTROL REMOTO (para el celular)
-// http://192.168.4.200:3000
 // Todo pasa por el broker MQTT: lee robot/sensores/* y
 // robot/estado/*, y publica en robot/control/*.
+// v4: modos del cerebro (manual / explorar / guardia),
+//     saludar, bailar y hacer hablar al robot.
 // ============================================================
 
 import { useRef, useState } from "react";
 import Cara from "./Cara";
-import { useRobot, type Motor } from "@/lib/useRobot";
-import { NOMBRE, colorDistancia, fmtCm, mensaje } from "@/lib/textos";
+import { useRobot, type Modo, type Motor } from "@/lib/useRobot";
+import { MODOS_INFO, NOMBRE, colorDistancia, fmtCm, mensaje } from "@/lib/textos";
+
+const FRASES = ["¡Hola a todos!", `Me llamo ${NOMBRE}`, "¿Cómo están?", "¡Gracias por venir!"];
+const MAX_FRASE = 120;
 
 function Pill({ ok, wait, texto }: { ok: boolean; wait?: boolean; texto: string }) {
   return (
@@ -40,8 +44,11 @@ function Distancia({ label, d }: { label: string; d: number | null }) {
 export default function Control() {
   const r = useRobot();
   const [pulsado, setPulsado] = useState<Motor | null>(null);
+  const [texto, setTexto] = useState("");
+  const [errorTexto, setErrorTexto] = useState("");
   const activo = useRef<Motor | null>(null);
   const listo = r.broker === "conectado" && r.esp32;
+  const cerebroListo = listo && r.cerebro;
 
   // Mantener presionado = se mueve; soltar = para.
   const empezar = (m: Motor) => (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -71,6 +78,17 @@ export default function Control() {
     </button>
   );
 
+  const enviarFrase = (f: string) => {
+    const limpia = f.trim();
+    if (!limpia) {
+      setErrorTexto("Escribe una frase primero");
+      return;
+    }
+    r.decir(limpia.slice(0, MAX_FRASE));
+    setTexto("");
+    setErrorTexto("");
+  };
+
   const luzSel = r.luzModo === "AUTO" ? "auto" : r.luz ? "on" : "off";
 
   return (
@@ -83,18 +101,91 @@ export default function Control() {
         <div className="pills">
           <Pill ok={r.broker === "conectado"} wait={r.broker === "conectando"} texto="Broker" />
           <Pill ok={r.esp32} texto="ESP32" />
+          <Pill ok={r.cerebro} texto="Cerebro" />
         </div>
       </header>
 
       <div className="cara-mini">
-        <Cara mood={r.mood} motor={r.motor} luz={r.luz} fondo="#0d1220" />
-        <div className="cara-msg">{mensaje(r)}</div>
+        <Cara mood={r.mood} motor={r.motor} luz={r.luz} hablando={r.hablando} fondo="#0d1220" />
+        <div className="cara-msg" aria-live="polite">
+          {r.frase ? `“${r.frase}”` : mensaje(r)}
+        </div>
       </div>
 
       {r.eventoReciente?.startsWith("FRENO") && (
         <div className="aviso">⚠ Freno automático: obstáculo {r.eventoReciente.endsWith("DELANTE") ? "delante" : "detrás"}</div>
       )}
 
+      {/* ---------------- CEREBRO ---------------- */}
+      <div className="seccion-titulo">
+        Cerebro
+        <span>{r.cerebro ? `modo ${MODOS_INFO[r.modo].nombre.toLowerCase()}` : "no conectado"}</span>
+      </div>
+
+      {listo && !r.cerebro && (
+        <div className="aviso-suave">
+          La Lenovo todavía usa el puente antiguo. Para usar los modos, copia <b>puente.py</b> y{" "}
+          <b>cerebro.py</b> nuevos a la Lenovo y reinicia el servicio (está en la guía).
+        </div>
+      )}
+
+      <div className="modos" role="radiogroup" aria-label="Modo del robot">
+        {(Object.keys(MODOS_INFO) as Modo[]).map((m) => (
+          <button
+            key={m}
+            role="radio"
+            aria-checked={r.modo === m}
+            className={`modo ${r.modo === m && r.cerebro ? "sel" : ""}`}
+            disabled={!cerebroListo}
+            onClick={() => r.ponerModo(m)}
+          >
+            {MODOS_INFO[m].nombre}
+            <small>{MODOS_INFO[m].detalle}</small>
+          </button>
+        ))}
+      </div>
+
+      <div className="acciones">
+        <button className="accion" disabled={!cerebroListo} onClick={() => r.accion("saludar")}>
+          👋 Saludar
+        </button>
+        <button className="accion" disabled={!cerebroListo} onClick={() => r.accion("bailar")}>
+          🎵 Bailar
+        </button>
+      </div>
+
+      <form
+        className="decir"
+        onSubmit={(e) => {
+          e.preventDefault();
+          enviarFrase(texto);
+        }}
+      >
+        <input
+          value={texto}
+          maxLength={MAX_FRASE}
+          placeholder={`Escribe algo para que ${NOMBRE} lo diga`}
+          aria-label={`Frase para que ${NOMBRE} la diga en voz alta`}
+          onChange={(e) => {
+            setTexto(e.target.value);
+            if (errorTexto) setErrorTexto("");
+          }}
+          disabled={!cerebroListo}
+        />
+        <button type="submit" disabled={!cerebroListo}>
+          Decir
+        </button>
+      </form>
+      {errorTexto && <div className="form-error">{errorTexto}</div>}
+      <div className="frases">
+        {FRASES.map((f) => (
+          <button key={f} disabled={!cerebroListo} onClick={() => enviarFrase(f)}>
+            {f}
+          </button>
+        ))}
+      </div>
+
+      {/* ---------------- SENSORES ---------------- */}
       <div className="seccion-titulo">
         Sensores
         <span>{r.enVivo ? "en vivo" : "sin datos"}</span>
@@ -117,10 +208,16 @@ export default function Control() {
         </div>
       </div>
 
+      {/* ---------------- MOVIMIENTO ---------------- */}
       <div className="seccion-titulo">
         Movimiento
         <span>motor: {r.motor}</span>
       </div>
+      {r.cerebro && r.modo !== "manual" && (
+        <div className="aviso-suave">
+          {NOMBRE} está en modo <b>{MODOS_INFO[r.modo].nombre}</b>. Si tocas una flecha o STOP, vuelve a manual.
+        </div>
+      )}
       <div className="pad">
         {flecha("adelante", "arriba", "▲")}
         {flecha("izquierda", "izq", "◀")}

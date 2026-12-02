@@ -1,4 +1,8 @@
-# Robot IoT · ESP32 + Python + MQTT en la nube + Next.js
+# Robot IoT · ESP32 + Python + MQTT en la nube + Next.js  ·  v4 con cerebro
+
+> **Nuevo en v4:** INKI explora solo, esquiva mirando a los lados, saluda cuando detecta
+> a alguien, baila y habla. La ESP32 no cambia: el cerebro (`lenovo/cerebro.py`) corre
+> en la Lenovo. Para actualizar, lee **`ACTUALIZAR-A-V4.md`**.
 
 Los sensores del robot se publican en un **broker MQTT en la nube** y desde ese broker se controlan los actuadores, **desde cualquier lugar con internet**.
 
@@ -41,6 +45,13 @@ Los sensores del robot se publican en un **broker MQTT en la nube** y desde ese 
 | `robot/estado/evento` | robot → broker | `FRENO_OBSTACULO_DELANTE` / `..._DETRAS` |
 | `robot/control/motor` | broker → robot | `adelante` `atras` `izquierda` `derecha` `parar` |
 | `robot/control/luz` | broker → robot | `on` / `off` / `auto` |
+| `robot/control/modo` | broker → robot | `manual` / `explorar` / `guardia` (v4) |
+| `robot/control/accion` | broker → robot | `saludar` / `bailar` (v4) |
+| `robot/control/decir` | broker → robot | texto que INKI dice en voz alta (v4) |
+| `robot/estado/modo` | robot → broker | modo actual del cerebro (v4) |
+| `robot/estado/pensamiento` | robot → broker | lo que está decidiendo (v4) |
+| `robot/estado/expresion` | robot → broker | `feliz` `curioso` `alerta` `saludo` `baile` `pensando` `vigilante` `cansado` (v4) |
+| `robot/estado/habla` | robot → broker | lo que está diciendo, para subtítulos (v4) |
 
 Protocolo por el cable USB (115200 baudios): la ESP32 manda cada 500 ms
 `{"del":23.45,"tra":-1,"pir":1,"luz":0,"modo":"AUTO","motor":"parar"}`

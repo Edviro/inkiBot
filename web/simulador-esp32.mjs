@@ -2,6 +2,9 @@
 // Simulador del robot (ESP32 + puente) — para probar la web
 // SIN el robot. Publica sensores falsos al broker y responde
 // a robot/control/* igual que el robot real.
+// v4: también finge el cerebro (modos, saludar, bailar, decir)
+// solo para ver la carita. El cerebro de verdad está en
+// lenovo/cerebro.py (pruébalo con lenovo/esp32_simulada.py).
 //
 //   node simulador-esp32.mjs
 //
@@ -35,20 +38,46 @@ let luzManual = false;
 let t = 0;
 
 const pub = (topic, v) => c.publish(P + topic, String(v), { retain: true });
+const decir = (txt) => c.publish(P + "robot/estado/habla", txt);
+let modo = "manual";
+const EXPR = { manual: "feliz", explorar: "curioso", guardia: "vigilante" };
+const PENS = { manual: "", explorar: "Explorando… (simulado)", guardia: "Vigilando… avísame si llegas 👀" };
+const ponerModo = (m) => {
+  modo = m;
+  pub("robot/estado/modo", m);
+  pub("robot/estado/expresion", EXPR[m]);
+  pub("robot/estado/pensamiento", PENS[m]);
+};
+const accion = (expr, pens, frase, ms) => {
+  pub("robot/estado/expresion", expr);
+  pub("robot/estado/pensamiento", pens);
+  decir(frase);
+  setTimeout(() => ponerModo(modo), ms);
+};
 
 c.on("connect", () => {
   console.log("Simulador conectado a", url);
-  c.subscribe([P + "robot/control/motor", P + "robot/control/luz"]);
+  c.subscribe(P + "robot/control/#");
   pub("robot/estado/conexion", "ESP32_CONECTADO");
   pub("robot/estado/motor", motor);
   pub("robot/estado/luz_modo", "AUTO");
+  ponerModo("manual");
 });
 c.on("error", (e) => console.log("Error:", e.message));
 
-c.on("message", (topic, payload) => {
-  const m = payload.toString().trim().toLowerCase();
+c.on("message", (topic, payload, packet) => {
+  if (packet.retain) return;
+  const crudo = payload.toString().trim();
+  const m = crudo.toLowerCase();
+  if (topic.endsWith("robot/control/modo") && EXPR[m]) ponerModo(m);
+  if (topic.endsWith("robot/control/accion") && m === "saludar")
+    accion("saludo", "¡Veo a alguien! Saludando 👋", "¡Hola! Soy INKI, tu robot amigo.", 4000);
+  if (topic.endsWith("robot/control/accion") && m === "bailar")
+    accion("baile", "¡A bailar! 🎵", "¡A bailar!", 5000);
+  if (topic.endsWith("robot/control/decir")) decir(crudo);
   console.log("<-", topic, m);
   if (topic.endsWith("robot/control/motor")) {
+    if (modo !== "manual") ponerModo("manual");
     motor = m;
     pub("robot/estado/motor", motor);
   }

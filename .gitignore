@@ -1,0 +1,9 @@
+# Claves: nunca subirlas
+lenovo/config.env
+web/.env.local
+
+# Se generan solos
+lenovo/.venv/
+__pycache__/
+node_modules/
+.next/

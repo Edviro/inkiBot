@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
 """
 ==============================================================
- PUENTE  ESP32 (USB)  <-->  BROKER MQTT EN LA NUBE
+ PUENTE  ESP32 (USB)  <-->  BROKER MQTT EN LA NUBE   ·  v4
  Corre en la Lenovo del robot.
 
    ESP32 --USB--> puente.py --internet--> broker (EMQX Cloud)
+                     │
+                     └── cerebro.py  (modos explorar / guardia,
+                                      saludar, bailar, hablar)
 
  - Lee el JSON que manda la ESP32 por el cable y lo publica
    en los topics robot/sensores/* y robot/estado/*.
- - Escucha robot/control/* en el broker y se lo manda a la
-   ESP32 por el cable ("motor:adelante", "luz:on", ...).
+ - Escucha robot/control/* en el broker:
+     motor, luz        -> se mandan a la ESP32 (como antes)
+     modo, accion, decir -> los maneja el cerebro (NUEVO)
+ - La ESP32 NO se reprograma: usa el mismo protocolo USB.
+
+ Novedades v4:
+   * Cerebro autónomo (ver cerebro.py).
+   * Ignora órdenes "retained" guardadas en el broker (nunca
+     mueve el robot con una orden vieja al reconectar).
+   * Al cerrar el programa (Ctrl+C o systemctl stop) para los motores.
+   * Opcional: telemetría HTTP a la API Flask (INKI_DEVICE_TOKEN),
+     igual que puente_seguro.py. Si no lo configuras, no hace nada.
 
  La configuración se lee de lenovo/config.env (ver config.env.example).
- Para probarlo a mano:   python3 lenovo/puente.py
+ Para probarlo a mano:   .venv/bin/python lenovo/puente.py
 ==============================================================
 """
 
 import glob
 import json
 import os
+import queue
+import signal
 import socket
 import ssl
 import sys
@@ -50,6 +65,8 @@ def cargar_env(ruta):
 
 cargar_env(os.path.join(AQUI, "config.env"))
 
+import cerebro as cerebro_mod  # noqa: E402  (lee config.env, por eso va después)
+
 MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "8883"))
 MQTT_TLS = os.environ.get("MQTT_TLS", "1") == "1"
@@ -59,6 +76,10 @@ MQTT_CA = os.environ.get("MQTT_CA", "")  # opcional: ruta a emqxsl-ca.crt
 PREFIX = os.environ.get("TOPIC_PREFIX", "")
 SERIAL_PORT = os.environ.get("SERIAL_PORT", "auto")
 BAUD = int(os.environ.get("SERIAL_BAUD", "115200"))
+
+# Telemetría HTTP opcional (la misma de puente_seguro.py)
+HTTP_URL = os.environ.get("INKI_HTTP_URL", "http://127.0.0.1:5000/datos")
+HTTP_TOKEN = os.environ.get("INKI_DEVICE_TOKEN", "")
 
 # Para no gastar la cuota gratis: sensores como máximo cada 1 s,
 # y si no cambian, se reenvían cada 5 s igual (para que se vea vivo).
@@ -111,16 +132,63 @@ def abrir_serie():
     return s
 
 
+ultimo_enviado = {"texto": "", "t": 0.0}
+
+
 def enviar_a_esp32(texto):
     with lock_serie:
         if puerto is None:
-            log("No hay ESP32 conectada; se ignora:", texto)
             return
         try:
             puerto.write((texto + "\n").encode())
-            log("-> ESP32", texto)
+            # No llenar el log con la misma orden repetida
+            ahora = time.time()
+            if texto != ultimo_enviado["texto"] or ahora - ultimo_enviado["t"] > 2:
+                log("-> ESP32", texto)
+            ultimo_enviado.update(texto=texto, t=ahora)
         except (serial.SerialException, OSError) as e:
             log("Error escribiendo a la ESP32:", e)
+
+
+# --------------------------------------------------------------
+# Telemetría HTTP opcional (API Flask del laboratorio)
+# --------------------------------------------------------------
+
+http_cola = queue.Queue(maxsize=1)
+ultimo_http = 0.0
+HTTP_ACTIVO = len(HTTP_TOKEN) >= 24
+
+
+def http_worker():
+    import requests  # solo se necesita si la telemetría HTTP está activa
+    with requests.Session() as session:
+        while True:
+            data = http_cola.get()
+            try:
+                r = session.post(HTTP_URL, json=data,
+                                 headers={"Authorization": "Bearer " + HTTP_TOKEN}, timeout=2)
+                if r.status_code != 200:
+                    log("HTTP telemetría:", r.status_code)
+            except requests.RequestException:
+                log("API HTTP no disponible")
+
+
+def enviar_http(data):
+    global ultimo_http
+    if not HTTP_ACTIVO:
+        return
+    ahora = time.monotonic()
+    if ahora - ultimo_http < 1:
+        return
+    ultimo_http = ahora
+    try:
+        http_cola.put_nowait(data)
+    except queue.Full:
+        try:
+            http_cola.get_nowait()
+            http_cola.put_nowait(data)
+        except (queue.Empty, queue.Full):
+            pass
 
 
 # --------------------------------------------------------------
@@ -155,6 +223,15 @@ def publicar(topic, valor, forzar=False):
         ultimo_t[topic] = ahora
 
 
+def publicar_cerebro(topic, valor, retener):
+    """Lo que piensa/dice el cerebro: se publica tal cual, sin latido."""
+    if cliente.is_connected():
+        cliente.publish(T(topic), valor, qos=0, retain=retener)
+
+
+cerebro = cerebro_mod.Cerebro(enviar=enviar_a_esp32, publicar=publicar_cerebro, log=log)
+
+
 def marcar_esp32(online):
     global esp32_online
     if online != esp32_online:
@@ -171,6 +248,7 @@ def al_conectar(c, userdata, flags, reason_code, properties):
     c.subscribe(T("robot/control/#"), qos=1)
     ultimo.clear()  # al reconectar, reenviar todo
     marcar_esp32(esp32_online)
+    cerebro.publicar_estado()
 
 
 def al_desconectar(c, userdata, flags, reason_code, properties):
@@ -178,12 +256,23 @@ def al_desconectar(c, userdata, flags, reason_code, properties):
 
 
 def al_mensaje(c, userdata, msg):
+    if msg.retain:
+        # Una orden guardada en el broker es VIEJA: nunca se ejecuta.
+        return
     topic = msg.topic[len(PREFIX):]
-    valor = msg.payload.decode(errors="ignore").strip().lower()
+    crudo = msg.payload.decode(errors="ignore").strip()
+    valor = crudo.lower()
+
     if topic == "robot/control/motor" and valor in MOTORES:
-        enviar_a_esp32("motor:" + valor)
+        cerebro.orden_motor(valor)          # el humano siempre manda
     elif topic == "robot/control/luz" and valor in LUCES:
         enviar_a_esp32("luz:" + valor)
+    elif topic == "robot/control/modo":
+        cerebro.set_modo(valor)
+    elif topic == "robot/control/accion":
+        cerebro.accion(valor)
+    elif topic == "robot/control/decir":
+        cerebro.decir(crudo)                # aquí se respetan mayúsculas
     else:
         log("Orden desconocida:", msg.topic, valor)
 
@@ -220,9 +309,12 @@ def procesar_linea(linea):
         return
 
     if "evento" in d:
+        cerebro.on_evento(d["evento"])
         publicar("robot/estado/evento", str(d["evento"]), forzar=True)
         log("Evento:", d["evento"])
         return
+
+    cerebro.on_telemetria(d)
 
     # Actuadores: al instante, apenas cambian
     publicar("robot/estado/luz", "ENCENDIDA" if d.get("luz") else "APAGADA")
@@ -237,16 +329,45 @@ def procesar_linea(linea):
         publicar("robot/sensores/delantero_cm", distancia(d.get("del")))
         publicar("robot/sensores/trasero_cm", distancia(d.get("tra")))
 
+    enviar_http(d)
+
 
 # --------------------------------------------------------------
 # Bucle principal
 # --------------------------------------------------------------
 
+def salir(*_):
+    """Ctrl+C o 'systemctl stop': primero frenar."""
+    log("Saliendo… paro los motores")
+    try:
+        if lock_serie.acquire(timeout=1):   # sin bloquearse si otro hilo lo tenía
+            try:
+                if puerto is not None:
+                    puerto.write(b"motor:parar\n")
+            except (serial.SerialException, OSError):
+                pass
+            finally:
+                lock_serie.release()
+        if cliente.is_connected():
+            cliente.publish(T("robot/estado/conexion"), "ESP32_DESCONECTADO",
+                            qos=1, retain=True).wait_for_publish(2)
+    finally:
+        cliente.loop_stop()
+        os._exit(0)
+
+
 def main():
     global puerto
+    signal.signal(signal.SIGTERM, salir)
+    signal.signal(signal.SIGINT, salir)
+
     log(f"Broker: {MQTT_HOST}:{MQTT_PORT} TLS={'sí' if MQTT_TLS else 'no'} usuario={MQTT_USER or '-'}")
+    if HTTP_ACTIVO:
+        log("Telemetría HTTP activa ->", HTTP_URL)
+        threading.Thread(target=http_worker, daemon=True).start()
     cliente.connect_async(MQTT_HOST, MQTT_PORT, keepalive=20)
     cliente.loop_start()
+    cerebro.iniciar()
 
     ultimo_dato = 0.0
     aviso_sin_puerto = 0.0
@@ -294,11 +415,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        log("Saliendo…")
-        if cliente.is_connected():
-            cliente.publish(T("robot/estado/conexion"), "ESP32_DESCONECTADO", qos=1, retain=True).wait_for_publish(2)
-        cliente.loop_stop()
-        sys.exit(0)
+    main()

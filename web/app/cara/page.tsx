@@ -9,17 +9,23 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import Cara from "../Cara";
 import { useRobot, DISTANCIA_ALERTA } from "@/lib/useRobot";
-import { NOMBRE, colorDistancia, fmtCm, mensaje } from "@/lib/textos";
+import { MODOS_INFO, NOMBRE, colorDistancia, fmtCm, mensaje } from "@/lib/textos";
 
 // QR de WiFi solo si se configura (en modo nube el celular usa sus datos)
 const SSID = process.env.NEXT_PUBLIC_WIFI_SSID ?? "";
 const PASS = process.env.NEXT_PUBLIC_WIFI_PASS ?? "";
 
-const COLOR_MSG = {
+const COLOR_MSG: Record<string, string> = {
   feliz: "var(--cian)",
+  saludo: "var(--cian)",
+  vigilante: "var(--cian)",
   sorpresa: "#fde047",
   alerta: "var(--rojo)",
   dormido: "var(--suave)",
+  cansado: "var(--suave)",
+  baile: "#c4b5fd",
+  curioso: "#7dd3fc",
+  pensando: "#a5b4fc",
 };
 
 export default function PantallaRobot() {
@@ -40,7 +46,10 @@ export default function PantallaRobot() {
   return (
     <main className="robot">
       <div className="robot-top">
-        <span>{NOMBRE}</span>
+        <span>
+          {NOMBRE}
+          {r.cerebro && r.enVivo ? ` · modo ${MODOS_INFO[r.modo].nombre.toLowerCase()}` : ""}
+        </span>
         <span style={{ marginRight: qrWifi ? "28vmin" : "16vmin" }}>
           Broker {r.broker === "conectado" ? "●" : "○"} · ESP32 {r.esp32 ? "●" : "○"}
         </span>
@@ -62,11 +71,16 @@ export default function PantallaRobot() {
       </div>
 
       <div className="robot-cara">
-        <Cara mood={r.mood} motor={r.motor} luz={r.luz} />
+        <Cara mood={r.mood} motor={r.motor} luz={r.luz} hablando={r.hablando} />
       </div>
 
-      <div className="robot-msg" style={{ color: COLOR_MSG[r.mood] }}>
-        {mensaje(r)}
+      {/* Subtítulos: lo que dice INKI también se lee (accesible para personas sordas) */}
+      <div
+        className={`robot-msg ${r.frase ? "habla" : ""}`}
+        style={{ color: COLOR_MSG[r.mood] }}
+        aria-live="polite"
+      >
+        {r.frase ? `“${r.frase}”` : mensaje(r)}
       </div>
 
       <div className="robot-datos">

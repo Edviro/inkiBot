@@ -16,7 +16,18 @@ const MQTT_USER = process.env.NEXT_PUBLIC_MQTT_USER || undefined;
 const MQTT_PASS = process.env.NEXT_PUBLIC_MQTT_PASS || undefined;
 
 export type Motor = "adelante" | "atras" | "izquierda" | "derecha" | "parar";
-export type Mood = "feliz" | "sorpresa" | "alerta" | "dormido";
+export type Modo = "manual" | "explorar" | "guardia";
+export type Mood =
+  | "feliz"
+  | "sorpresa"
+  | "alerta"
+  | "dormido"
+  | "saludo"
+  | "baile"
+  | "curioso"
+  | "pensando"
+  | "cansado"
+  | "vigilante";
 
 export type LogLine = { t: number; topic: string; value: string; dir: "in" | "out" };
 
@@ -31,6 +42,12 @@ export type RobotState = {
   motor: Motor;
   evento: { texto: string; t: number } | null;
   ultimoDato: number;        // timestamp del último dato de sensores
+  // --- Cerebro (puente v4 en la Lenovo) ---
+  cerebro: boolean;          // true si el puente publica robot/estado/modo
+  modo: Modo;
+  pensamiento: string;
+  expresion: string;
+  habla: { texto: string; t: number } | null;
   log: LogLine[];
 };
 
@@ -45,6 +62,11 @@ const inicial: RobotState = {
   motor: "parar",
   evento: null,
   ultimoDato: 0,
+  cerebro: false,
+  modo: "manual",
+  pensamiento: "",
+  expresion: "feliz",
+  habla: null,
   log: [],
 };
 
@@ -53,7 +75,14 @@ const num = (v: string) => {
   return Number.isFinite(n) ? n : null;
 };
 
+const MODOS: Modo[] = ["manual", "explorar", "guardia"];
+const EXPRESIONES_CEREBRO: Mood[] = ["curioso", "pensando", "cansado", "vigilante"];
+
 export const DISTANCIA_ALERTA = 20; // cm: la carita se asusta
+
+// Cuánto dura en pantalla una frase (aprox. lo que tarda en decirla)
+export const duracionHabla = (texto: string) =>
+  Math.min(9000, Math.max(1800, 900 + texto.length * 70));
 
 export function useRobot() {
   const [s, setS] = useState<RobotState>(inicial);
@@ -117,13 +146,28 @@ export function useRobot() {
           case "robot/estado/evento":
             if (fresco) n.evento = { texto: v, t };
             break;
+          case "robot/estado/modo":
+            if (MODOS.includes(v as Modo)) {
+              n.cerebro = true;
+              n.modo = v as Modo;
+            }
+            break;
+          case "robot/estado/pensamiento":
+            n.pensamiento = v;
+            break;
+          case "robot/estado/expresion":
+            n.expresion = v || "feliz";
+            break;
+          case "robot/estado/habla":
+            if (fresco && v) n.habla = { texto: v, t };
+            break;
         }
         n.log = [{ t, topic, value: v, dir: "in" as const }, ...p.log].slice(0, 40);
         return n;
       });
     });
 
-    const reloj = setInterval(() => setAhora(Date.now()), 500);
+    const reloj = setInterval(() => setAhora(Date.now()), 250);
     return () => {
       clearInterval(reloj);
       c.end(true);
@@ -142,6 +186,9 @@ export function useRobot() {
 
   const mover = useCallback((m: Motor) => publicar("robot/control/motor", m), [publicar]);
   const ponerLuz = useCallback((m: "on" | "off" | "auto") => publicar("robot/control/luz", m), [publicar]);
+  const ponerModo = useCallback((m: Modo) => publicar("robot/control/modo", m), [publicar]);
+  const accion = useCallback((a: "saludar" | "bailar") => publicar("robot/control/accion", a), [publicar]);
+  const decir = useCallback((texto: string) => publicar("robot/control/decir", texto), [publicar]);
 
   // "En vivo": hay broker y el puente dice que la ESP32 manda datos
   const enVivo = s.broker === "conectado" && s.esp32;
@@ -149,12 +196,31 @@ export function useRobot() {
   const cerca = (d: number | null) => d !== null && d < DISTANCIA_ALERTA;
   const obstaculo = cerca(s.delantero) || cerca(s.trasero);
 
+  const hablando = enVivo && s.habla !== null && ahora - s.habla.t < duracionHabla(s.habla.texto);
+  const frase = hablando && s.habla ? s.habla.texto : null;
+
+  const expr = s.cerebro ? (s.expresion as Mood) : "feliz";
   let mood: Mood = "feliz";
   if (!enVivo) mood = "dormido";
-  else if (obstaculo) mood = "alerta";
+  else if (expr === "saludo" || expr === "baile") mood = expr;
+  else if (obstaculo || expr === "alerta") mood = "alerta";
+  else if (EXPRESIONES_CEREBRO.includes(expr)) mood = expr;
   else if (s.pir) mood = "sorpresa";
 
   const eventoReciente = s.evento && ahora - s.evento.t < 3000 ? s.evento.texto : null;
 
-  return { ...s, enVivo, mood, obstaculo, eventoReciente, mover, ponerLuz };
+  return {
+    ...s,
+    enVivo,
+    mood,
+    obstaculo,
+    eventoReciente,
+    hablando,
+    frase,
+    mover,
+    ponerLuz,
+    ponerModo,
+    accion,
+    decir,
+  };
 }
